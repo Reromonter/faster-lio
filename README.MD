@@ -7,9 +7,9 @@ the base of [FastLIO2](https://github.com/hku-mars/FAST_LIO) and provides about 
 almost 1k-2k hz for solid-state lidars and over 100 hz for a typical 32 lines spinning lidar. Please refer to [our paper](./doc/faster-lio.pdf)
 for more details.
 
-**This fork is a ROS 2 (Humble) port.** The estimator itself is untouched; everything that talked to ROS 1 was
-rewritten. See [Changes in this fork](#changes-in-this-fork) for the full list. If you are looking for the original
-catkin/ROS 1 version, use [upstream](https://github.com/gaoxiang12/faster-lio).
+**This fork is a ROS 2 (Humble) port.** It also aligns the world frame with gravity and publishes how well each scan
+constrains the pose. See [Changes in this fork](#changes-in-this-fork) for the full list. The original ROS 1 version is
+[gaoxiang12/faster-lio](https://github.com/gaoxiang12/faster-lio).
 
 Below is the FPS tested with avia and velodyne 32 spinning lidar from FastLIO2 and [NCLT](http://robots.engin.umich.edu/nclt/), where "AMD" is tested with  AMD R7 5800X and "Intel" tested with Intel Xeon Gold 5218.
 
@@ -173,6 +173,7 @@ Published topics (relative — upstream published these as absolute `/cloud_regi
 | `cloud_registered_effect_world` | `sensor_msgs/msg/PointCloud2` |
 | `odometry` (was `/Odometry`) | `nav_msgs/msg/Odometry` |
 | `path` | `nav_msgs/msg/Path` |
+| `scan_information` (new, see [Scan information](#scan-information)) | `geometry_msgs/msg/PoseWithCovarianceStamped` |
 
 Subscriptions use `rclcpp::SensorDataQoS()` (best effort, keep-last 200 for lidar / 2000 for IMU), which is compatible
 with both reliable and best-effort publishers.
@@ -182,46 +183,65 @@ something else in your system already owns that edge.
 
 ## Changes in this fork
 
-Build system:
+Most of the diff is the port from ROS 1 to ROS 2. One change affects the estimate itself: the world frame is aligned with
+gravity. One output is new: a topic that shows which directions the current scan constrains.
 
-- catkin → `ament_cmake`; `cmake/packages.cmake`, `src/CMakeLists.txt` and `app/CMakeLists.txt` folded into one
-  top-level `CMakeLists.txt`. Plain-cmake (non-ROS) builds are no longer supported.
-- `thirdparty/livox_ros_driver` converted to a `rosidl_generate_interfaces` message-only package (`std_msgs/Header` in
-  `CustomMsg.msg`, `member_of_group` rosidl_interface_packages). Must be built as a sibling package, see
-  [Compile](#compile).
-- `-g -ggdb` removed from the default Release flags, behind the `FASTER_LIO_DEBUG_SYMBOLS` option.
-- Installs the library, both executables (into `lib/faster_lio`) and `config/`.
+### Estimator
 
-ROS 1 → ROS 2 API:
+**Gravity-aligned world frame.** The z-axis of the world frame points up, also when the robot starts on a slope. Upstream
+uses the orientation of the IMU at startup as the world frame, so a tilted start gives a tilted trajectory and map. The
+direction of gravity comes from the averaged accelerometer readings during initialization, so keep the robot still until
+it is done.
 
-- `LaserMapping` now derives from `rclcpp::Node`; `InitROS(ros::NodeHandle&)` → `InitROS()`, and the publisher arguments
-  dropped off the `Publish*` methods since they use the members.
-- Parameters read via `declare_parameter` instead of `nh.param`, with `/` replaced by `.` in every name. New parameter:
-  `publish.tf_en`.
-- `ros::Subscriber`/`ros::Publisher` → typed `rclcpp::Subscription`/`rclcpp::Publisher`. The lidar subscription is split
-  into `sub_pcl_livox_` / `sub_pcl_std_` because the two are now distinct types.
-- `tf::TransformBroadcaster` (a function-local static) → an owned `tf2_ros::TransformBroadcaster` member.
-- `msg/Pose6D.msg` deleted — it was only ever used internally, so it is a plain `struct faster_lio::Pose6D` now.
-- `ros::Time::toSec()` / `ros::Time().fromSec()` → `common::ToSec()` / `common::FromSec()` helpers on
-  `builtin_interfaces::msg::Time`.
-- `boost::array` → `std::array`; dropped the `eigen_conversions` and `unsupported/Eigen/ArpackSupport` includes.
-- `ROS_WARN` → `LOG(WARNING)`, `ROS_ASSERT` → `assert`.
-- Offline replay moved from `rosbag::View` to `rosbag2_cpp::Reader` with explicit `rclcpp::Serialization`
-  deserialization per message type.
-- Both executables call `rclcpp::init_and_remove_ros_arguments()` first and hand the *remaining* argv to gflags.
-  Parsing raw argv with gflags instead makes it consume or reject `--ros-args`, and the node silently comes up with
-  default parameters.
+### Scan information
 
-Fixes made along the way:
+`scan_information` tells how well the current scan alone constrains each direction, without the IMU. On flat open ground,
+for example, a scan says little about horizontal motion and yaw.
 
-- `imu_processing.hpp` and `use-ikfom.hpp` define free functions and out-of-class methods in headers; they are `inline`
-  now, which is what the multi-TU ament build requires.
-- `SyncPackages()` takes `mtx_buffer_` — it reads the buffers the subscription callbacks write.
-- `HesaiHandler` returns early on an empty cloud; the loops below it index `points[0]` and `points[plsize - 1]`.
-- `PublishOdometry` fills the covariance before publishing, not after.
+- The type is `geometry_msgs/msg/PoseWithCovarianceStamped`, one message per scan, in online mode only.
+- **The `covariance` field holds an information matrix, not a covariance.** Large values mean well constrained. Small
+  eigenvalues mark the directions the scan does not constrain.
+- The order is x, y, z, roll, pitch, yaw in world axes. The units are 1/m² for position and 1/rad² for rotation.
+- The matrix is HᵀH / `LASER_POINT_COV` from the last iteration of the filter update. It is zero when no point of the
+  scan could be matched.
 
-Not ported: `launch/*.launch` and `docker/` are the upstream ROS 1 / noetic files. They are left in the tree for
-reference but are neither installed nor usable as-is.
+### What is different when you use it
+
+| | Upstream (ROS 1) | This fork (ROS 2) |
+|---|---|---|
+| Build | catkin or plain CMake | colcon, `ament_cmake` |
+| Livox messages | built as part of the package | separate package, move it next to `faster_lio` ([Compile](#compile)) |
+| Debug symbols in Release | always | only with `-DFASTER_LIO_DEBUG_SYMBOLS=ON` |
+| Parameter names, online mode | `common/lid_topic` | `common.lid_topic` ([Online mode](#online-mode)) |
+| Bags, offline mode | ROS 1 bag file | rosbag2 directory ([Offline mode](#offline-mode)) |
+| Output topics | absolute, `/cloud_registered` | relative, so a namespace moves all of them |
+| Odometry topic | `/Odometry` | `odometry` |
+| Transform on `/tf` | always published | can be turned off with `publish.tf_en: false` |
+| Input queues | 200000 messages | 200 for LiDAR, 2000 for the IMU. Older messages are dropped if the node falls behind |
+
+### Small fixes
+
+- The covariance in `odometry` belongs to the published pose. Upstream sent the one of the previous scan.
+- An empty cloud from a Hesai LiDAR no longer causes an out-of-bounds read.
+- `SyncPackages()` locks the buffers that it shares with the subscription callbacks.
+- Functions defined in `imu_processing.hpp` and `use-ikfom.hpp` are `inline`, so several source files can include them.
+
+### Where to look in the code
+
+| File | Content |
+|---|---|
+| [`src/laser_mapping.cc`](src/laser_mapping.cc) | Parameters, subscriptions, publishers and `PublishScanInformation` |
+| [`include/imu_processing.hpp`](include/imu_processing.hpp) | Gravity alignment, in `IMUInit` |
+| [`include/common_lib.h`](include/common_lib.h) | Time conversion, and `Pose6D`, which was a ROS message |
+| [`app/`](app) | The two programs. ROS arguments are removed before gflags reads the rest |
+
+### Not ported
+
+These are still the ROS 1 files. They are kept for reference and do not work as they are:
+
+- `launch/*.launch`
+- `docker/`
+- the RViz files in `rviz_cfg/` and `config/rviz/`
 
 # Acknowledgements
 
@@ -245,6 +265,8 @@ doi={10.1109/LRA.2022.3152830}}
 
 # Known Issues
 
+- The pose covariance in `odometry` has the rotation block first and the position block second. ROS expects position
+  first. This comes from upstream. `scan_information` uses the ROS order.
 - iVox is somehow sensitive to the voxel size. Please enlarge the voxel size if FasterLIO is not stable in your
   application.
 - set -march=native in cmake may cause a core dump in the PCL point cloud deconstruction step (Ubuntu 20.04, gcc 11, AMD
